@@ -1,0 +1,91 @@
+name: Build Pang OS ISO
+on:
+  push:
+    paths:
+      - 'index.html'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Lightweight Alpine Pang OS ISO
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y squashfs-tools grub-efi-amd64-bin grub-pc-bin isolinux syslinux-common xorriso mtools dosfstools
+          mkdir -p /tmp/alpine-root /tmp/iso/boot/grub /tmp/iso/EFI/BOOT /tmp/iso/isolinux
+
+          docker run --rm --privileged \
+            -v "$GITHUB_WORKSPACE/index.html:/index.html:ro" \
+            -v "/tmp/alpine-root:/target" \
+            alpine:latest /bin/sh -c '
+            set -e
+            apk update
+            apk add --no-cache alpine-base linux-lts mkinitfs cage chromium mesa-dri-gallium pipewire wireplumber seatd font-noto eudev
+            rc-update add devfs sysinit && rc-update add dmesg sysinit && rc-update add mdev sysinit && rc-update add hwdrivers sysinit
+            rc-update add modules boot && rc-update add sysctl boot && rc-update add hostname boot && rc-update add bootmisc boot && rc-update add seatd default
+            adduser -D pang && addgroup pang seat && addgroup pang video && addgroup pang audio
+            sed -i "s|^tty1::.*|tty1::respawn:/bin/login -f pang|" /etc/inittab
+            mkdir -p /opt/pang-os && cp /index.html /opt/pang-os/index.html
+            cat << "PROFILE" > /home/pang/.profile
+          if [ -z "$WAYLAND_DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
+            export XDG_RUNTIME_DIR=/tmp/runtime-pang
+            mkdir -p $XDG_RUNTIME_DIR && chmod 0700 $XDG_RUNTIME_DIR
+            exec cage -- chromium-browser --kiosk --no-first-run --disable-infobars --disable-session-crashed-bubble --autoplay-policy=no-user-gesture-required --enable-webgl --ignore-gpu-blocklist --allow-file-access-from-files --no-pings --disable-background-networking --disable-component-update --user-data-dir=/home/pang/pang-data file:///opt/pang-os/index.html
+          fi
+          PROFILE
+            chown -R 1000:1000 /home/pang
+            KVER=$(ls /lib/modules | head -n1)
+            mkinitfs -F "base kms scsi virtio usb squashfs loop cdrom" -o /boot/initramfs-lts "$KVER"
+            rm -rf /var/cache/apk/*
+            cp -a /bin /etc /home /lib /opt /root /sbin /usr /var /boot /target/
+            mkdir -p /target/dev /target/proc /target/sys /target/tmp /target/run /target/mnt /target/media
+          '
+
+          sudo cp /tmp/alpine-root/boot/vmlinuz-lts /tmp/iso/boot/vmlinuz
+          sudo cp /tmp/alpine-root/boot/initramfs-lts /tmp/iso/boot/initrd
+          sudo rm -rf /tmp/alpine-root/boot/*
+          sudo mksquashfs /tmp/alpine-root /tmp/iso/root.squashfs -comp gzip
+
+          cat << 'GRUB' > /tmp/iso/boot/grub/grub.cfg
+          set timeout=1
+          set default=0
+          menuentry "Pang OS" {
+              linux /boot/vmlinuz root=/dev/ram0 alpine_dev=cdrom:iso9660 modules=loop,squashfs,sd-mod,usb-storage quiet loglevel=0
+              initrd /boot/initrd
+          }
+          GRUB
+
+          grub-mkstandalone -O x86_64-efi -o /tmp/iso/EFI/BOOT/BOOTX64.EFI "boot/grub/grub.cfg=/tmp/iso/boot/grub/grub.cfg"
+          dd if=/dev/zero of=/tmp/iso/efiboot.img bs=1M count=10
+          sudo mkfs.vfat /tmp/iso/efiboot.img
+          mmd -i /tmp/iso/efiboot.img ::/EFI ::/EFI/BOOT
+          mcopy -i /tmp/iso/efiboot.img /tmp/iso/EFI/BOOT/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+
+          cp /usr/lib/ISOLINUX/isolinux.bin /usr/lib/syslinux/modules/bios/ldlinux.c32 /tmp/iso/isolinux/
+          cat << 'ISO' > /tmp/iso/isolinux/isolinux.cfg
+          DEFAULT pang
+          LABEL pang
+            KERNEL /boot/vmlinuz
+            APPEND initrd=/boot/initrd root=/dev/ram0 alpine_dev=cdrom:iso9660 modules=loop,squashfs,sd-mod,usb-storage quiet loglevel=0
+          ISO
+
+          sudo xorriso -as mkisofs \
+            -o pang-os.iso \
+            -isohybrid-mbr /usr/lib/ISOLINUX/isohdpfx.bin \
+            -c isolinux/boot.cat -b isolinux/isolinux.bin \
+            -no-emul-boot -boot-load-size 4 -boot-info-table \
+            -eltorito-alt-boot -e efiboot.img -no-emul-boot -isohybrid-gpt-basdat \
+            /tmp/iso
+
+      - name: Publish Release ISO
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Pang OS Latest Build
+          files: pang-os.iso
